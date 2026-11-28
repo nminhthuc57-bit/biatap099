@@ -1,0 +1,332 @@
+import json
+import os
+import re
+from datetime import datetime
+from flask import Flask, render_template, request, redirect, url_for
+
+app = Flask(__name__)
+DATA_FILE = "notes.json"
+
+INITIAL_NOTES = [
+    {
+        "id": 1,
+        "title": "Ôn tập cấu trúc điều kiện và vòng lặp",
+        "date": "2026-11-24",
+        "tag": "Học tập",
+        "content": "Hệ thống lại cách dùng if/else, for, while, điều kiện dừng và lỗi lặp vô hạn thường gặp."
+    },
+    {
+        "id": 2,
+        "title": "Lịch học tập và nghỉ ngơi buổi tối",
+        "date": "2026-11-24",
+        "tag": "Kế hoạch",
+        "content": "Học tập trung 45 phút, nghỉ giải lao 10 phút; ngủ sớm để giữ tỉnh táo cho buổi học sáng hôm sau."
+    },
+    {
+        "id": 3,
+        "title": "Làm quen Git và quản lý phiên bản mã nguồn",
+        "date": "2026-11-25",
+        "tag": "Học tập",
+        "content": "Nắm vững luồng init, add, commit, push để theo dõi lịch sử thay đổi và khôi phục mã nguồn khi cần."
+    },
+    {
+        "id": 4,
+        "title": "Thực đơn bữa ăn đơn giản, tiết kiệm",
+        "date": "2026-11-25",
+        "tag": "Đời sống",
+        "content": "Ưu tiên rau xanh, món luộc/canh dễ chế biến, mua sắm đúng nhu cầu để tối ưu chi phí sinh hoạt."
+    },
+    {
+        "id": 5,
+        "title": "Cách thiết kế giao diện web gọn, dễ nhìn",
+        "date": "2026-11-26",
+        "tag": "Học tập",
+        "content": "Phân cấp tiêu đề rõ ràng, khoảng cách hợp lý, độ tương phản cao và bố cục dễ thao tác trên màn hình."
+    },
+    {
+        "id": 6,
+        "title": "Checklist kiểm tra trước buổi thuyết trình",
+        "date": "2026-11-26",
+        "tag": "Kế hoạch",
+        "content": "Kiểm tra slide, kết nối mạng, bản chạy thử sản phẩm và chuẩn bị sẵn ý chính cho phần hỏi đáp."
+    },
+    {
+        "id": 7,
+        "title": "Gỡ lỗi (debug) khi ứng dụng chạy sai",
+        "date": "2026-11-27",
+        "tag": "Kỹ năng",
+        "content": "Đọc kỹ thông báo lỗi, kiểm tra từng luồng dữ liệu đầu vào thay vì sửa ngẫu nhiên nhiều chỗ cùng lúc."
+    },
+    {
+        "id": 8,
+        "title": "Tổng kết mục tiêu tuần và việc cần ưu tiên",
+        "date": "2026-11-27",
+        "tag": "Kế hoạch",
+        "content": "Chọn ra 3 đầu việc ưu tiên cao nhất trong tuần và chuyển các việc ít cấp bách sang tuần kế tiếp."
+    },
+    {
+        "id": 9,
+        "title": "Nguyên tắc ghi chú hiệu quả để dễ tra cứu",
+        "date": "2026-11-28",
+        "tag": "Kỹ năng",
+        "content": "Viết ngắn gọn, tách ý mạch lạc, gắn nhãn đúng chủ đề và tóm tắt lại ý chính sau mỗi buổi học/làm việc."
+    },
+    {
+        "id": 10,
+        "title": "Đánh giá 5 ngày áp dụng hệ thống ghi chú",
+        "date": "2026-11-28",
+        "tag": "Đời sống",
+        "content": "Ghi chú giúp nhớ việc rõ ràng và giảm quên sót; duy trì cập nhật hằng ngày thay vì dồn cuối tuần."
+    }
+]
+
+
+def load_notes():
+    if not os.path.exists(DATA_FILE):
+        save_notes(INITIAL_NOTES)
+        return INITIAL_NOTES
+    with open(DATA_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_notes(notes):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(notes, f, ensure_ascii=False, indent=2)
+
+
+def ask_gemini(prompt, fallback):
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        return fallback
+    try:
+        from google import genai
+        client = genai.Client(api_key=api_key)
+        res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        return res.text.strip() if res.text else fallback
+    except Exception:
+        return fallback
+
+
+def local_tag(text):
+    t = text.lower()
+    if any(k in t for k in ["học", "vòng lặp", "git", "giao diện", "web"]):
+        return "Học tập"
+    if any(k in t for k in ["lịch", "checklist", "thuyết trình", "mục tiêu"]):
+        return "Kế hoạch"
+    if any(k in t for k in ["ăn", "tiết kiệm", "5 ngày", "ghi chú giúp"]):
+        return "Đời sống"
+    return "Kỹ năng"
+
+
+def local_summary(content):
+    parts = [p.strip() for p in re.split(r"[.;\n]+", content) if p.strip()]
+    return " | ".join(parts[:2]) if parts else content
+
+
+def local_qa(question, notes):
+    words = [w for w in re.findall(r"\w+", question.lower()) if len(w) > 2]
+    hits = [
+        f"- [{n['date']}] {n['title']}: {n['content']}"
+        for n in notes
+        if any(w in f"{n['title']} {n['content']} {n['tag']} {n['date']}".lower() for w in words)
+    ]
+    return "\n".join(hits[:4]) if hits else "Không tìm thấy ghi chú liên quan."
+
+
+@app.route("/")
+def index():
+    notes = load_notes()
+    q = request.args.get("q", "").strip().lower()
+    tag = request.args.get("tag", "Tất cả").strip()
+    date = request.args.get("date", "").strip()
+    ai_result = request.args.get("ai_result", "")
+    edit_id = request.args.get("edit_id", type=int)
+
+    filtered = notes
+    if q:
+        filtered = [n for n in filtered if q in n["title"].lower() or q in n["content"].lower() or q in n["tag"].lower()]
+    if tag and tag != "Tất cả":
+        filtered = [n for n in filtered if n["tag"] == tag]
+    if date:
+        filtered = [n for n in filtered if n["date"] == date]
+
+    edit_note = next((n for n in notes if n["id"] == edit_id), None) if edit_id else None
+    dates = sorted({n["date"] for n in notes})
+    tags = ["Tất cả", "Học tập", "Kế hoạch", "Đời sống", "Kỹ năng"]
+
+    return render_template(
+        "index.html",
+        notes=filtered,
+        total_count=len(notes),
+        dates=dates,
+        tags=tags,
+        selected_tag=tag,
+        selected_date=date,
+        search_q=q,
+        ai_result=ai_result,
+        edit_note=edit_note
+    )
+
+
+@app.route("/save", methods=["POST"])
+def save():
+    notes = load_notes()
+    note_id = request.form.get("id", type=int)
+    title = request.form.get("title", "").strip()
+    date = request.form.get("date", "").strip() or datetime.now().strftime("%Y-%m-%d")
+    tag = request.form.get("tag", "").strip()
+    content = request.form.get("content", "").strip()
+
+    if not title or not content:
+        return redirect(url_for("index"))
+
+    if not tag or tag == "AI tự gợi ý":
+        tag = ask_gemini(
+            f"Trả về đúng 1 nhãn trong [Học tập, Kế hoạch, Đời sống, Kỹ năng] cho: {title} - {content}",
+            local_tag(f"{title} {content}")
+        )
+
+    if note_id:
+        for n in notes:
+            if n["id"] == note_id:
+                n.update({"title": title, "date": date, "tag": tag, "content": content})
+                break
+    else:
+        next_id = max([n["id"] for n in notes], default=0) + 1
+        notes.append({"id": next_id, "title": title, "date": date, "tag": tag, "content": content})
+
+    save_notes(notes)
+    return redirect(url_for("index"))
+
+
+@app.route("/delete/<int:note_id>", methods=["POST"])
+def delete(note_id):
+    save_notes([n for n in load_notes() if n["id"] != note_id])
+    return redirect(url_for("index"))
+
+
+@app.route("/ai/summarize/<int:note_id>", methods=["POST"])
+def ai_summarize(note_id):
+    notes = load_notes()
+    target = next((n for n in notes if n["id"] == note_id), None)
+    if not target:
+        return redirect(url_for("index"))
+    result = ask_gemini(
+        f"Tóm tắt ngắn gọn bằng tiếng Việt ghi chú này:\n{target['title']}: {target['content']}",
+        local_summary(target["content"])
+    )
+    return redirect(url_for("index", ai_result=f"[{target['title']}] {result}"))
+
+
+@app.route("/ai/ask", methods=["POST"])
+def ai_ask():
+    question = request.form.get("question", "").strip()
+    notes = load_notes()
+    if not question:
+        return redirect(url_for("index"))
+    ctx = "\n".join([f"({n['date']}) [{n['tag']}] {n['title']}: {n['content']}" for n in notes])
+    result = ask_gemini(
+        f"Dựa trên ghi chú sau, hãy trả lời ngắn gọn bằng tiếng Việt:\n{ctx}\n\nCâu hỏi: {question}",
+        local_qa(question, notes)
+    )
+    return redirect(url_for("index", ai_result=result))
+
+
+if __name__ == "__main__":
+    app.run(debug=True)
+    <!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quản lý ghi chú cá nhân</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; background: #f3f4f6; color: #111827; }
+    header { background: #1d4ed8; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; }
+    .wrap { max-width: 1100px; margin: 20px auto; padding: 0 16px; display: grid; grid-template-columns: 260px 1fr; gap: 20px; }
+    .card { background: #fff; padding: 16px; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); margin-bottom: 16px; }
+    input, select, textarea, button { width: 100%; box-sizing: border-box; padding: 8px; margin: 6px 0 12px; border-radius: 6px; border: 1px solid #d1d5db; }
+    button { background: #2563eb; color: #fff; border: none; font-weight: bold; cursor: pointer; }
+    .note { border: 1px solid #e5e7eb; border-radius: 6px; padding: 12px; margin-bottom: 10px; background: #fafafa; }
+    .tag { background: #dbeafe; color: #1e40af; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: bold; }
+    .row { display: flex; gap: 8px; }
+    .row form, .row a { flex: 1; margin: 0; text-decoration: none; }
+    .row button { margin: 0; padding: 6px; font-size: 13px; }
+    .del { background: #dc2626; }
+    .ai-sub { background: #4b5563; }
+    .ai-box { background: #eff6ff; border-left: 4px solid #2563eb; padding: 12px; border-radius: 6px; white-space: pre-line; margin-bottom: 16px; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Quản lý ghi chú cá nhân</strong>
+    <span>Tổng: {{ total_count }} ghi chú</span>
+  </header>
+  <div class="wrap">
+    <div>
+      <div class="card">
+        <h3>Tìm kiếm & Lọc</h3>
+        <form method="GET" action="/">
+          <input type="text" name="q" placeholder="Từ khóa..." value="{{ search_q }}" />
+          <select name="tag">
+            {% for t in tags %}
+              <option value="{{ t }}" {% if t == selected_tag %}selected{% endif %}>{{ t }}</option>
+            {% endfor %}
+          </select>
+          <select name="date">
+            <option value="">Tất cả ngày</option>
+            {% for d in dates %}
+              <option value="{{ d }}" {% if d == selected_date %}selected{% endif %}>{{ d }}</option>
+            {% endfor %}
+          </select>
+          <button type="submit">Lọc</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3>AI Hỏi đáp ghi chú</h3>
+        <form method="POST" action="/ai/ask">
+          <input type="text" name="question" placeholder="Câu hỏi..." required />
+          <button type="submit">Hỏi AI</button>
+        </form>
+      </div>
+    </div>
+    <div>
+      {% if ai_result %}
+        <div class="ai-box"><strong>AI:</strong><br />{{ ai_result }}</div>
+      {% endif %}
+      <div class="card">
+        <h3>{{ "Cập nhật ghi chú" if edit_note else "Thêm ghi chú mới" }}</h3>
+        <form method="POST" action="/save">
+          {% if edit_note %}<input type="hidden" name="id" value="{{ edit_note.id }}" />{% endif %}
+          <input type="text" name="title" placeholder="Tiêu đề" value="{{ edit_note.title if edit_note else '' }}" required />
+          <input type="date" name="date" value="{{ edit_note.date if edit_note else '2026-11-28' }}" required />
+          <select name="tag">
+            <option value="AI tự gợi ý">AI tự gợi ý</option>
+            {% for t in tags if t != "Tất cả" %}
+              <option value="{{ t }}" {% if edit_note and edit_note.tag == t %}selected{% endif %}>{{ t }}</option>
+            {% endfor %}
+          </select>
+          <textarea name="content" rows="3" placeholder="Nội dung ghi chú" required>{{ edit_note.content if edit_note else '' }}</textarea>
+          <button type="submit">{{ "Lưu thay đổi" if edit_note else "Thêm ghi chú" }}</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3>Danh sách ({{ notes|length }})</h3>
+        {% for n in notes %}
+          <div class="note">
+            <div><span class="tag">{{ n.tag }}</span> • {{ n.date }}</div>
+            <h4>{{ n.title }}</h4>
+            <p>{{ n.content }}</p>
+            <div class="row">
+              <form method="POST" action="/ai/summarize/{{ n.id }}"><button type="submit" class="ai-sub">AI Tóm tắt</button></form>
+              <a href="/?edit_id={{ n.id }}"><button type="button">Sửa</button></a>
+              <form method="POST" action="/delete/{{ n.id }}"><button type="submit" class="del">Xóa</button></form>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</body>
+</html>
+```[cite: 1, 2]
